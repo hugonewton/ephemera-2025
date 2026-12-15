@@ -1238,17 +1238,25 @@ document.addEventListener("DOMContentLoaded", () => {
 /// RECHERCHE BLOG
 //////////////////////////////
 
-/* Filtre la liste des articles sans recharger la page : ils sont déjà tous dans
-   le DOM, on masque ceux qui ne correspondent pas. Recherche sur le titre et le
-   résumé, insensible à la casse et aux accents, tous les mots doivent sortir.
+/* Filtre les articles sans recharger la page.
+
+   La liste Webflow est paginée : seuls 24 des 154 articles publiés sont dans le
+   DOM. Chercher dans le DOM revient donc à ignorer 85 % du blog. On interroge
+   un index JSON servi par le worker, reconstruit à chaque publication, qui
+   couvre tous les articles de la langue courante.
+
+   Tant que cette route n'existe pas — ou si elle échoue — on retombe sur le
+   comportement d'origine : filtrage des seules cartes présentes. Dégradé, mais
+   jamais cassé, et le jour du déploiement rien ne change pour le visiteur.
+
+   Les résultats sont rendus en clonant une carte existante et en remplaçant ses
+   champs. Aucun HTML n'est construit en chaîne : la structure reste celle du
+   Designer, et le style suit automatiquement.
 
    Le résumé sous le champ (« 12 résultats pour "paris" ») est assemblé à partir
    d'éléments qui vivent dans le HTML : aucune phrase n'est écrite ici, sinon
    elle échapperait à la traduction. Le JS ne pose que le nombre, le terme et
    l'état (aucun / singulier / pluriel), le reste est du contenu Webflow.
-
-   L'index est relu à chaque frappe plutôt que mis en cache : si la page est
-   traduite, c'est le texte réellement affiché qui est cherché.
 
    Le site est traduit par Weglot (fr, en, nl, de, it). Ce que le visiteur tape ne doit
    évidemment pas être traduit : on marque le terme et le compteur avec la classe
@@ -1266,11 +1274,15 @@ document.addEventListener("DOMContentLoaded", () => {
   const clear = wrap.querySelector(".blog_search_clear");
   if (!input) return;
 
-  const items = Array.from(list.children);
-  if (!items.length) return;
+  // les cartes rendues par Webflow pour la page courante
+  const natifs = Array.from(list.children);
+  if (!natifs.length) return;
+
+  const pagination = document.querySelector(".blog_pagination");
+  const modele = natifs[0].cloneNode(true);
 
   const normalise = (value) =>
-    (value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    (value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
 
   const haystack = (item) =>
     normalise(
@@ -1280,6 +1292,57 @@ document.addEventListener("DOMContentLoaded", () => {
         .map((el) => el.textContent)
         .join(" ")
     );
+
+  /* Index complet du blog, chargé en tâche de fond. Chaque entrée porte :
+     t = titre, d = résumé, u = url, i = image, a = texte alternatif,
+     j = date déjà formatée par le worker (le client ne fait aucun calcul de date).
+     Le texte cherché est normalisé une fois à la réception, pas à chaque frappe. */
+  let index = null;
+  const prepare = (entree) => ({ ...entree, cherche: normalise(entree.t + " " + entree.d) });
+  const langue = (location.pathname.match(/^\/(en|nl|de|it)\//) || [])[1] || "fr";
+
+  fetch("/__blog-index?locale=" + langue, { headers: { accept: "application/json" } })
+    .then((reponse) => (reponse.ok ? reponse.json() : null))
+    .then((donnees) => {
+      if (!Array.isArray(donnees) || !donnees.length) return;
+      index = donnees.map(prepare);
+      if (input.value.trim()) filter(); // l'index est arrivé après une saisie
+    })
+    .catch(() => {});
+
+  /* Construit une carte de résultat à partir du modèle cloné. */
+  function carte(entree) {
+    const node = modele.cloneNode(true);
+    node.dataset.resultat = "true";
+
+    const img = node.querySelector(".blog_card_image_wrap img");
+    if (img) {
+      // le srcset du modèle pointe vers une autre image : il doit disparaître
+      img.removeAttribute("srcset");
+      img.removeAttribute("sizes");
+      if (entree.i) img.src = entree.i;
+      img.alt = entree.a || "";
+    }
+
+    const titre = node.querySelector(".blog_card_heading_wrap h2");
+    if (titre) titre.textContent = entree.t;
+
+    const desc = node.querySelector(".blog_card_desc_wrap p");
+    if (desc) desc.textContent = entree.d;
+
+    // la date du modèle n'est pas celle du résultat : on la remplace ou on la vide
+    const date = node.querySelector(".blog_card_text_bottom p");
+    if (date) date.textContent = entree.j || "";
+
+    node.querySelectorAll(".clickable_wrap a").forEach((lien) => {
+      lien.href = entree.u;
+    });
+    node.querySelectorAll(".clickable_text").forEach((el) => {
+      el.textContent = entree.t;
+    });
+
+    return node;
+  }
 
   // valeur de repli, écrasée dès que le champ en a une dans le Designer
   if (!input.placeholder) input.placeholder = "Rechercher un article";
@@ -1306,17 +1369,36 @@ document.addEventListener("DOMContentLoaded", () => {
     const terms = normalise(query).split(/\s+/).filter(Boolean);
     let shown = 0;
 
-    items.forEach((item) => {
-      const text = terms.length ? haystack(item) : "";
-      const match = !terms.length || terms.every((word) => text.includes(word));
-      item.style.display = match ? "" : "none";
-      if (match) shown += 1;
-    });
+    // les résultats du tour précédent, s'il y en avait
+    list.querySelectorAll("[data-resultat]").forEach((el) => el.remove());
+
+    if (index && terms.length) {
+      // recherche sur tout le blog : la liste paginée laisse place aux résultats
+      natifs.forEach((item) => {
+        item.style.display = "none";
+      });
+      if (pagination) pagination.style.display = "none";
+
+      const trouves = index.filter((entree) =>
+        terms.every((mot) => entree.cherche.includes(mot))
+      );
+      trouves.forEach((entree) => list.appendChild(carte(entree)));
+      shown = trouves.length;
+    } else {
+      // pas de requête, ou index indisponible : on filtre ce qui est là
+      natifs.forEach((item) => {
+        const text = terms.length ? haystack(item) : "";
+        const match = !terms.length || terms.every((word) => text.includes(word));
+        item.style.display = match ? "" : "none";
+        if (match) shown += 1;
+      });
+      if (pagination) pagination.style.display = terms.length ? "none" : "";
+    }
 
     wrap.classList.toggle("has-query", terms.length > 0);
     wrap.setAttribute("data-results", shown === 0 ? "none" : shown === 1 ? "one" : "many");
     if (count) count.textContent = shown;
-    if (term) term.textContent = "\u00AB\u00A0" + query + "\u00A0\u00BB";
+    if (term) term.textContent = "« " + query + " »";
   }
 
   input.addEventListener("input", filter);
