@@ -918,10 +918,47 @@ document.addEventListener("DOMContentLoaded", function () {
     return loc.origin + newPath + loc.search + loc.hash;
   }
 
+  /* Sur un article de blog, la règle « préfixe + même chemin » est fausse : chaque
+     traduction a son propre slug. Le worker expose le groupe de traduction de
+     l'article ; on s'en sert pour recalculer les cibles. Une langue absente du
+     groupe renvoie vers le listing du blog dans cette langue, ce qui vaut mieux
+     qu'un lien qui revient sur la même page. Tout échec laisse le comportement
+     générique en place. */
+  const articleBlog = location.pathname.match(
+    /^(?:\/(?:en|nl|de|it))?\/blog\/([^/]+)\/?$/
+  );
+
+  function cibleBlog(groupe, lang) {
+    const slug = groupe[lang];
+    const prefixe = lang === "fr" ? "" : "/" + lang;
+    return location.origin + prefixe + "/blog" + (slug ? "/" + slug : "");
+  }
+
+  if (articleBlog) {
+    fetch("/__blog-group?slug=" + encodeURIComponent(articleBlog[1]), {
+      headers: { accept: "application/json" },
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((groupe) => {
+        // Un seul membre : aucune traduction n'existe, on laisse le comportement
+        // générique, qui garde l'utilisateur sur l'article plutôt que de le
+        // renvoyer sur le listing.
+        if (!groupe || typeof groupe !== "object" || Object.keys(groupe).length < 2) return;
+        document.querySelectorAll("[data-lang-switch]").forEach(function (el) {
+          const lang = el.getAttribute("data-lang-switch");
+          el.setAttribute("data-lang-href", cibleBlog(groupe, lang));
+        });
+      })
+      .catch(() => {});
+  }
+
   document.querySelectorAll("[data-lang-switch]").forEach(function (el) {
     el.addEventListener("click", function (e) {
       e.preventDefault();
-      window.location.href = getUrl(window.location, el.getAttribute("data-lang-switch"));
+      // La cible calculée depuis le groupe prime quand elle existe.
+      const calculee = el.getAttribute("data-lang-href");
+      window.location.href =
+        calculee || getUrl(window.location, el.getAttribute("data-lang-switch"));
     });
   });
 });
